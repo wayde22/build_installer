@@ -13,8 +13,20 @@ you get a single `Setup.exe` you can hand to anyone.
 ## Features
 
 - Simple `customtkinter` GUI — no command line needed.
-- One-click pipeline: PyInstaller (`--onedir --windowed`) → generated `.iss` →
-  Inno Setup compiler.
+- One-click pipeline: PyInstaller → generated `.iss` → Inno Setup compiler.
+- **Choosable output folder** — write the installer anywhere (e.g. a USB/thumb
+  drive) or leave it blank to use `installer-output` next to your script.
+- **Build options**: windowed vs console, single-file vs one-folder, and whether
+  to bundle `customtkinter` data files.
+- **Cancellable builds** — a Cancel button stops the running build (it terminates
+  the active PyInstaller/Inno subprocess).
+- **Overwrite warning** before clobbering an existing installer of the same
+  name/version.
+- **Remembered preferences** — your last script, app name, company, version,
+  output folder, and build options are saved between sessions and restored on the
+  next launch.
+- **Persistent file logging** — every build is appended to a timestamped log file
+  that survives closing the app.
 - Live build log streamed in real time.
 - Per-user install (`PrivilegesRequired=lowest`) to
   `%LOCALAPPDATA%\Programs\<AppName>`.
@@ -49,23 +61,60 @@ pip install -r requirements.txt
 ## Usage
 
 ```powershell
-python main.py
+python build_installer.py
 ```
 
 1. **Browse** to your main `.py` file (the app name is auto-filled from the
    filename).
 2. Enter the **application name**, **version**, and **company/publisher**.
 3. (Optional) Pick an **`.ico`** file for the app icon.
-4. Click **🚀 Build Installer** and watch the log.
-5. On success, click **📂 Open Output Folder** — your installer is at:
+4. (Optional) Choose an **Output Folder** (e.g. a thumb drive). Leave it blank to
+   use `installer-output` next to your script.
+5. (Optional) Adjust **Build Options** (see below).
+6. Click **🚀 Build Installer** and watch the log. Use **🛑 Cancel** to stop.
+7. On success, click **📂 Open Output Folder** — your installer is at:
 
 ```
-<your-project>/installer-output/<AppName>_Setup_v<version>.exe
+<output-folder>/<AppName>_Setup_v<version>.exe
 ```
+
+where `<output-folder>` is the one you chose, or `<your-project>/installer-output`
+by default.
 
 > The build runs relative to the folder containing your selected script. Old
 > `build/`, `dist/<AppName>/`, and `.spec` artifacts are cleaned automatically
-> on each run.
+> on each run. If an installer with the same name/version already exists, you're
+> asked to confirm before it's overwritten.
+
+### Build options
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| **Windowed (no console)** | on | `--windowed` for GUI apps; turn off (`--console`) for command-line tools so a terminal stays open. |
+| **Single-file .exe** | off | `--onefile` produces one self-extracting `.exe`; off (`--onedir`) produces a folder (faster startup). |
+| **Bundle customtkinter data** | on | Adds `--collect-data customtkinter`. Turn off if your app doesn't use customtkinter. |
+
+### Logs
+
+Every build is appended to a timestamped log file at:
+
+```
+%USERPROFILE%\.build_installer\build_installer.log
+```
+
+The exact path is shown at the bottom of the window.
+
+### Remembered settings
+
+When you close the app, your cross-project preferences are saved to:
+
+```
+%USERPROFILE%\.build_installer\settings.json
+```
+
+Remembered: **main Python file**, **application name**, **version**,
+**company/publisher**, **output folder**, and the three **build options**. Delete
+`settings.json` to reset to defaults.
 
 ---
 
@@ -73,7 +122,7 @@ python main.py
 
 ```
 build_installer/
-├── main.py            # Entry point — launches the GUI
+├── build_installer.py # Entry point — launches the GUI
 ├── app.py             # customtkinter window + threading glue
 ├── builder.py         # GUI-agnostic build pipeline (PyInstaller + Inno Setup)
 ├── config.py          # Constants and defaults
@@ -94,18 +143,34 @@ opts = BuildOptions(
     app_name="MyApp",
     version="1.0.0",
     company="Acme",
+    output_dir="",        # "" -> installer-output next to the script
+    windowed=True,        # False for a console app
+    onefile=False,        # True for a single-file .exe
+    collect_data=True,    # bundle customtkinter data files
 )
 result = build_installer(opts, log=print)
 print(result.success, result.installer_path)
+```
+
+Pass a `BuildCanceller` as the third argument to make the build cancellable from
+another thread:
+
+```python
+from builder import BuildCanceller, build_installer
+
+canceller = BuildCanceller()
+# ... call canceller.cancel() from elsewhere to stop the build ...
+result = build_installer(opts, log=print, canceller=canceller)
 ```
 
 ---
 
 ## Building this tool into its own installer
 
-This tool can build itself. Run `python main.py`, select this project's
-`main.py`, name it (e.g. `InstallerBuilder`), and build — PyInstaller picks up
-`app.py`, `builder.py`, and `config.py` automatically via dependency analysis.
+This tool can build itself. Run `python build_installer.py`, select this project's
+`build_installer.py`, name it (e.g. `InstallerBuilder`), and build — PyInstaller
+picks up `app.py`, `builder.py`, and `config.py` automatically via dependency
+analysis.
 
 ---
 
@@ -125,3 +190,8 @@ search paths).
   a script that errors on startup.
 - **App name changed automatically** — characters illegal in Windows file names
   are replaced with `_`.
+- **Cancelled build left partial files** — cancelling terminates the current
+  step; leftover `build/`/`dist/` artifacts are cleaned automatically on the next
+  build.
+- **Need to inspect a past build** — check the log file at
+  `%USERPROFILE%\.build_installer\build_installer.log`.

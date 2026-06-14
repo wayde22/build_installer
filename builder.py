@@ -11,6 +11,7 @@ import sys
 import glob
 import uuid
 import shutil
+import threading
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -35,6 +36,13 @@ class BuildOptions:
     version: str
     company: str
     icon_path: str = ""
+    # Where the finished installer is written. Empty -> "installer-output"
+    # next to the selected script.
+    output_dir: str = ""
+    # Build flags (mirrored by checkboxes in the GUI).
+    windowed: bool = True          # --windowed (GUI) vs --console
+    onefile: bool = False          # --onefile (single exe) vs --onedir
+    collect_data: bool = True      # bundle data files for COLLECT_DATA_PACKAGES
 
 
 @dataclass(slots=True)
@@ -45,6 +53,35 @@ class BuildResult:
     message: str
     installer_path: str | None = None
     output_dir: str | None = None
+    cancelled: bool = False
+
+
+class BuildCanceller:
+    """Coordinates cooperative cancellation of an in-flight build.
+
+    The GUI calls :meth:`cancel` from the main thread; the build worker checks
+    :meth:`is_cancelled` between steps and registers each subprocess so it can
+    be terminated promptly.
+    """
+
+    def __init__(self) -> None:
+        self._event = threading.Event()
+        self._process: subprocess.Popen | None = None
+        self._lock = threading.Lock()
+
+    def cancel(self) -> None:
+        self._event.set()
+        with self._lock:
+            process = self._process
+        if process and process.poll() is None:
+            process.terminate()
+
+    def is_cancelled(self) -> bool:
+        return self._event.is_set()
+
+    def register(self, process: subprocess.Popen | None) -> None:
+        with self._lock:
+            self._process = process
 
 
 def sanitize_app_name(name: str) -> str:
@@ -100,11 +137,44 @@ def find_iscc() -> str | None:
     return shutil.which("ISCC")
 
 
-def run_command(cmd: list[str], cwd: str, log: LogFn) -> int:
+def resolve_output_dir(opts: BuildOptions) -> str:
+    """Return the folder the installer will be written to.
+
+    Uses the user-chosen ``output_dir`` if set, otherwise an ``installer-output``
+    folder next to the selected script.
+    """
+    chosen = opts.output_dir.strip()
+    if chosen:
+        return chosen
+    project_dir = os.path.dirname(opts.script_path.strip())
+    return os.path.join(project_dir, "installer-output")
+
+
+def expected_installer_path(opts: BuildOptions) -> str:
+    """Compute where the installer for ``opts`` will be written.
+
+    Used by the GUI to warn before overwriting an existing installer. The path
+    is deterministic from the app name and version, independent of build flags.
+    """
+    app_name = sanitize_app_name(opts.app_name.strip())
+    version = opts.version.strip()
+    return os.path.join(
+        resolve_output_dir(opts), f"{app_name}_Setup_v{version}.exe"
+    )
+
+
+def run_command(
+    cmd: list[str],
+    cwd: str,
+    log: LogFn,
+    canceller: "BuildCanceller | None" = None,
+) -> int:
     """Run a command, streaming combined output to ``log`` in real time.
 
     Returns the process exit code. Output is decoded as UTF-8 with
-    replacement so unusual console bytes never crash the build.
+    replacement so unusual console bytes never crash the build. If a
+    ``canceller`` is supplied, the process is registered so it can be
+    terminated mid-run.
     """
     process = subprocess.Popen(
         cmd,
@@ -118,12 +188,19 @@ def run_command(cmd: list[str], cwd: str, log: LogFn) -> int:
         creationflags=NO_WINDOW_FLAG,
     )
 
-    assert process.stdout is not None
-    for line in process.stdout:
-        log(line.rstrip("\n"))
+    if canceller is not None:
+        canceller.register(process)
 
-    process.wait()
-    return process.returncode
+    try:
+        assert process.stdout is not None
+        for line in process.stdout:
+            log(line.rstrip("\n"))
+
+        process.wait()
+        return process.returncode
+    finally:
+        if canceller is not None:
+            canceller.register(None)
 
 
 def _format_command(cmd: list[str]) -> str:
@@ -138,7 +215,7 @@ def _render_iss(
     company: str,
     exe_name: str,
     icon_path: str,
-    app_dist_folder: str,
+    files_source: str,
     installer_output_dir: str,
 ) -> str:
     """Build the contents of the generated Inno Setup script."""
@@ -173,7 +250,7 @@ WizardStyle=modern
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
 
 [Files]
-Source: "{app_dist_folder}\\*"; DestDir: "{{app}}"; Flags: ignoreversion recursesubdirs createallsubdirs
+{files_source}
 
 [Icons]
 Name: "{{autoprograms}}\\{{#MyAppName}}"; Filename: "{{app}}\\{{#MyAppExeName}}"; WorkingDir: "{{app}}"
@@ -189,12 +266,21 @@ Type: dirifempty; Name: "{{localappdata}}\\{{#MyAppName}}"
 """
 
 
-def build_installer(opts: BuildOptions, log: LogFn) -> BuildResult:
+def build_installer(
+    opts: BuildOptions,
+    log: LogFn,
+    canceller: "BuildCanceller | None" = None,
+) -> BuildResult:
     """Run the full PyInstaller + Inno Setup pipeline.
 
     Progress is streamed via ``log``; the result describes success/failure and,
-    on success, where the installer was written.
+    on success, where the installer was written. If ``canceller`` is cancelled
+    the pipeline stops at the next checkpoint and returns a cancelled result.
     """
+
+    def cancelled() -> bool:
+        return canceller is not None and canceller.is_cancelled()
+
     try:
         is_valid, error_message = validate_options(opts)
         if not is_valid:
@@ -219,12 +305,19 @@ def build_installer(opts: BuildOptions, log: LogFn) -> BuildResult:
         build_dir = os.path.join(project_dir, "build")
         spec_file = os.path.join(project_dir, f"{app_name}.spec")
         app_dist_folder = os.path.join(dist_dir, app_name)
-        installer_output_dir = os.path.join(project_dir, "installer-output")
+        onefile_exe = os.path.join(dist_dir, f"{app_name}.exe")
+        installer_output_dir = resolve_output_dir(opts)
         iss_path = os.path.join(project_dir, "generated_setup.iss")
 
         log("Starting build process...")
         log(f"Project folder: {project_dir}")
+        log(f"Output folder: {installer_output_dir}")
         log(f"App name: {app_name}")
+        log(
+            "Mode: "
+            f"{'one-file' if opts.onefile else 'one-folder'}, "
+            f"{'windowed' if opts.windowed else 'console'}"
+        )
         log("")
 
         # Clean old build output
@@ -232,15 +325,26 @@ def build_installer(opts: BuildOptions, log: LogFn) -> BuildResult:
 
         if os.path.exists(app_dist_folder):
             shutil.rmtree(app_dist_folder)
+        if os.path.exists(onefile_exe):
+            os.remove(onefile_exe)
         if os.path.exists(build_dir):
             shutil.rmtree(build_dir)
         if os.path.exists(spec_file):
             os.remove(spec_file)
 
-        os.makedirs(installer_output_dir, exist_ok=True)
+        try:
+            os.makedirs(installer_output_dir, exist_ok=True)
+        except OSError as ex:
+            log(f"❌ Could not create the output folder: {installer_output_dir}")
+            log(str(ex))
+            return BuildResult(False, "Output folder is not accessible.")
 
         log("✅ Old build files cleaned.")
         log("")
+
+        if cancelled():
+            log("🛑 Build cancelled.")
+            return BuildResult(False, "Build cancelled.", cancelled=True)
 
         # Step 1: PyInstaller
         log("⏳ Step 1: Running PyInstaller...")
@@ -251,13 +355,14 @@ def build_installer(opts: BuildOptions, log: LogFn) -> BuildResult:
             "PyInstaller",
             "--noconfirm",
             "--clean",
-            "--onedir",
-            "--windowed",
+            "--onefile" if opts.onefile else "--onedir",
+            "--windowed" if opts.windowed else "--console",
             f"--name={app_name}",
         ]
 
-        for package in COLLECT_DATA_PACKAGES:
-            pyi_cmd.extend(["--collect-data", package])
+        if opts.collect_data:
+            for package in COLLECT_DATA_PACKAGES:
+                pyi_cmd.extend(["--collect-data", package])
 
         if icon_path:
             if os.path.exists(icon_path) and icon_path.lower().endswith(".ico"):
@@ -271,19 +376,39 @@ def build_installer(opts: BuildOptions, log: LogFn) -> BuildResult:
         log(_format_command(pyi_cmd))
         log("")
 
-        if run_command(pyi_cmd, project_dir, log) != 0:
+        if run_command(pyi_cmd, project_dir, log, canceller) != 0:
+            if cancelled():
+                log("🛑 Build cancelled.")
+                return BuildResult(False, "Build cancelled.", cancelled=True)
             log("❌ PyInstaller failed.")
             return BuildResult(False, "PyInstaller failed.")
 
-        built_exes = glob.glob(os.path.join(app_dist_folder, "*.exe"))
+        if opts.onefile:
+            built_exes = [onefile_exe] if os.path.exists(onefile_exe) else []
+            search_location = dist_dir
+            files_source = (
+                f'Source: "{onefile_exe}"; DestDir: "{{app}}"; Flags: ignoreversion'
+            )
+        else:
+            built_exes = glob.glob(os.path.join(app_dist_folder, "*.exe"))
+            search_location = app_dist_folder
+            files_source = (
+                f'Source: "{app_dist_folder}\\*"; DestDir: "{{app}}"; '
+                "Flags: ignoreversion recursesubdirs createallsubdirs"
+            )
+
         if not built_exes:
             log("❌ PyInstaller completed, but no .exe was found.")
-            log(f"Looked in: {app_dist_folder}")
+            log(f"Looked in: {search_location}")
             return BuildResult(False, "No .exe produced by PyInstaller.")
 
         exe_name = os.path.basename(built_exes[0])
         log(f"✅ PyInstaller completed successfully (found {exe_name}).")
         log("")
+
+        if cancelled():
+            log("🛑 Build cancelled.")
+            return BuildResult(False, "Build cancelled.", cancelled=True)
 
         # Step 2: Generate Inno Setup script
         log("⏳ Step 2: Generating Inno Setup script...")
@@ -294,7 +419,7 @@ def build_installer(opts: BuildOptions, log: LogFn) -> BuildResult:
             company=company,
             exe_name=exe_name,
             icon_path=icon_path,
-            app_dist_folder=app_dist_folder,
+            files_source=files_source,
             installer_output_dir=installer_output_dir,
         )
 
@@ -321,7 +446,10 @@ def build_installer(opts: BuildOptions, log: LogFn) -> BuildResult:
         log(_format_command(inno_cmd))
         log("")
 
-        if run_command(inno_cmd, project_dir, log) != 0:
+        if run_command(inno_cmd, project_dir, log, canceller) != 0:
+            if cancelled():
+                log("🛑 Build cancelled.")
+                return BuildResult(False, "Build cancelled.", cancelled=True)
             log("❌ Inno Setup compilation failed.")
             return BuildResult(False, "Inno Setup compilation failed.")
 
