@@ -23,6 +23,8 @@ COLLECT_DATA_PACKAGES = ["customtkinter"]
 INNO_SETUP_PATHS = [
     r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
     r"C:\Program Files\Inno Setup 6\ISCC.exe",
+    # Per-user install (no admin required) — common on restricted machines.
+    os.path.join(os.path.expanduser("~"), r"AppData\Local\Programs\Inno Setup 6\ISCC.exe"),
 ]
 
 # Characters that are illegal in Windows file names / break PyInstaller.

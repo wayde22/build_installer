@@ -137,6 +137,43 @@ def find_iscc() -> str | None:
     return shutil.which("ISCC")
 
 
+def _subprocess_env() -> dict[str, str]:
+    """Return an environment for child processes that won't break venv lookups.
+
+    ``PYTHONHOME`` is stripped: if it leaks in from the parent process it forces
+    the (venv) interpreter to resolve its standard library and site-packages in
+    the wrong place — the classic cause of a venv Python failing to import its
+    own installed packages such as PyInstaller.
+    """
+    env = os.environ.copy()
+    env.pop("PYTHONHOME", None)
+    return env
+
+
+def check_pyinstaller(python_exe: str) -> tuple[bool, str]:
+    """Check whether ``python_exe`` can import PyInstaller.
+
+    Returns ``(available, detail)`` where ``detail`` is the version string when
+    available, or the captured error otherwise.
+    """
+    try:
+        result = subprocess.run(
+            [python_exe, "-c", "import PyInstaller; print(PyInstaller.__version__)"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=NO_WINDOW_FLAG,
+            env=_subprocess_env(),
+        )
+    except OSError as ex:
+        return False, str(ex)
+
+    if result.returncode == 0:
+        return True, result.stdout.strip()
+    return False, (result.stderr or result.stdout).strip()
+
+
 def resolve_output_dir(opts: BuildOptions) -> str:
     """Return the folder the installer will be written to.
 
@@ -186,6 +223,7 @@ def run_command(
         errors="replace",
         bufsize=1,
         creationflags=NO_WINDOW_FLAG,
+        env=_subprocess_env(),
     )
 
     if canceller is not None:
@@ -318,6 +356,21 @@ def build_installer(
             f"{'one-file' if opts.onefile else 'one-folder'}, "
             f"{'windowed' if opts.windowed else 'console'}"
         )
+        log("")
+
+        # Preflight: confirm PyInstaller is importable by this interpreter
+        # before we touch anything on disk.
+        log("🔎 Checking build tools...")
+        available, detail = check_pyinstaller(sys.executable)
+        if not available:
+            log("❌ PyInstaller is not available for the active Python interpreter:")
+            log(f"   {sys.executable}")
+            log("Install it into that environment with:")
+            log(f'   "{sys.executable}" -m pip install pyinstaller')
+            if detail:
+                log(f"Details: {detail}")
+            return BuildResult(False, "PyInstaller is not installed for the active Python.")
+        log(f"✅ PyInstaller {detail} found.")
         log("")
 
         # Clean old build output

@@ -184,6 +184,13 @@ search paths).
 
 ## Troubleshooting
 
+- **"PyInstaller is not available for the active Python interpreter"** — the
+  builder runs PyInstaller with the *same* Python that launched the app, so it
+  must be installed in that environment. The log prints the exact interpreter and
+  an install command; run it (typically
+  `.\.venv\Scripts\python.exe -m pip install -r requirements.txt`), then relaunch
+  the app and build again. The app also strips `PYTHONHOME` from the build
+  environment so a leaked value can't hide a venv's own packages.
 - **"Inno Setup compiler (ISCC.exe) was not found"** — install Inno Setup 6, or
   ensure `ISCC.exe` is on your `PATH`.
 - **PyInstaller produced no `.exe`** — check the log; usually a missing import or
